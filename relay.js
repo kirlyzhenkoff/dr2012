@@ -44,9 +44,9 @@ function transport(topics,onMessage,onStatus){
    clients.push(c);
    c.on('connect',()=>{
     if(closed)return;
-    c.subscribe(topics,{qos:0},err=>{
+    c.subscribe(topics,{qos:1},(err,granted)=>{
      if(closed)return;
-     if(!err){ready.add(c);status()}else{ready.delete(c);status()}
+     if(!err&&(!granted||granted.every(g=>g.qos<128))){ready.add(c);status()}else{ready.delete(c);status();try{c.reconnect()}catch{}}
     });
    });
    const lost=()=>{if(ready.delete(c))status()};
@@ -54,7 +54,7 @@ function transport(topics,onMessage,onStatus){
    c.on('message',(topic,payload)=>{if(!closed)Promise.resolve(onMessage(topic,payload)).catch(()=>{})});
   }catch{}
  }
- return {get online(){return ready.size>0},send(topic,payload){for(const c of ready)try{c.publish(topic,payload,{qos:0,retain:false})}catch{}},close(){closed=true;for(const c of clients)try{c.end(true)}catch{}ready.clear()}};
+ return {get online(){return ready.size>0},send(topic,payload){for(const c of ready)try{c.publish(topic,payload,{qos:1,retain:false})}catch{}},close(){closed=true;for(const c of clients)try{c.end(true)}catch{}ready.clear()}};
 }
 async function host({room,secret,pins,onStatus,onJoin,onVote,onLeave}){
  const configs={};for(const [role,pin] of Object.entries(pins))configs[role]=await roleKey(room,secret,pin);
@@ -84,19 +84,24 @@ async function host({room,secret,pins,onStatus,onJoin,onVote,onLeave}){
  const sweep=setInterval(()=>{for(const r of Object.keys(active))if(Date.now()-seen[r]>22000){const id=active[r];delete active[r];delete seen[r];onLeave?.(r,id)}},4000);
  return{close(){closed=true;clearInterval(sweep);net?.close()}};
 }
-async function join({room,secret,pin,onStatus,onView}){
- const cfg=await roleKey(room,secret,pin),id=random(10);let net=null,closed=false,lastRev=-1,lastView=null,pending=null;
- async function send(m){if(closed||!net?.online)return;const encrypted=await encode(cfg.key,{...m,id});if(!closed)net.send(cfg.topic+'/up',encrypted)}
+async function join({room,secret,pin,onStatus,onView,onStale}){
+ const cfg=await roleKey(room,secret,pin),id=random(10);let net=null,closed=false,lastRev=-1,lastView=null,pending=null,lastRx=Date.now(),lastRestart=0;
+ async function send(m){if(closed||!net?.online)return;const encrypted=await encode(cfg.key,{...m,id});if(!closed)net?.send(cfg.topic+'/up',encrypted)}
  const hello=()=>send({type:'hello'});
- net=transport([cfg.topic+'/down/'+id],async(topic,raw)=>{
+ const receive=async(topic,raw)=>{
   let m;try{m=await decode(cfg.key,raw)}catch{return}
-  if(m?.type!=='view'||m.id!==id||!Number.isFinite(m.rev)||m.rev<=lastRev)return;
-  lastRev=m.rev;lastView=m.view;
+  if(closed||m?.type!=='view'||m.id!==id||!Number.isFinite(m.rev)||m.rev<=lastRev)return;
+  lastRev=m.rev;lastView=m.view;lastRx=Date.now();
   if(pending&&(lastView.index!==pending.index||lastView.submitted||lastView.reveal||lastView.phase!=='blitz'))pending=null;
   onView(lastView);
- },n=>{onStatus?.(n);if(n)hello()});
- const tick=setInterval(()=>{hello();if(pending)send(pending)},2500);
- return{vote(index,choice){if(![0,1].includes(choice))return;pending={type:'vote',index,choice};send(pending)},close(){send({type:'leave'});closed=true;clearInterval(tick);net?.close()}};
+ };
+ function open(){net=transport([cfg.topic+'/down/'+id],receive,n=>{if(closed)return;onStatus?.(n);if(n)hello()});hello()}
+ function refresh(force=false){if(closed)return;hello();if(pending)send(pending);if((force||Date.now()-lastRx>9000)&&Date.now()-lastRestart>3000){lastRestart=Date.now();lastRx=lastRestart;onStale?.();net?.close();open()}}
+ const wake=()=>{if(!root.document||root.document.visibilityState!=='hidden')refresh(Date.now()-lastRx>3000)};
+ root.addEventListener?.('online',wake);root.addEventListener?.('focus',wake);root.document?.addEventListener('visibilitychange',wake);
+ open();
+ const tick=setInterval(()=>refresh(),1800);
+ return{refresh:()=>refresh(true),vote(index,choice){if(![0,1].includes(choice))return;pending={type:'vote',index,choice};send(pending)},close(){closed=true;clearInterval(tick);net?.close();root.removeEventListener?.('online',wake);root.removeEventListener?.('focus',wake);root.document?.removeEventListener('visibilitychange',wake)}};
 }
 root.OlgaRelay={host,join,random,_codec:{roleKey,encode,decode}};
 })(typeof window==='undefined'?globalThis:window);
